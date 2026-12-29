@@ -25,6 +25,9 @@ let oldVersion = true;
 let mode = 'ok';
 let navigationMarker = '';
 let calls = 0;
+let sameStopSearches = 0;
+let releaseOlderFavorite;
+let releaseTimer;
 const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     res.setHeader('Cache-Control', 'no-store');
@@ -44,6 +47,19 @@ const server = http.createServer((req, res) => {
             const stop = url.searchParams.get('BusStopCode');
             if (stop === '11111') return setTimeout(() => res.end(JSON.stringify({ Services: [{ ...buses, ServiceNo: '11' }] })), 500);
             if (stop === '22222') return res.end(JSON.stringify({ Services: [{ ...buses, ServiceNo: '22' }] }));
+        }
+        if (mode === 'same-stop-favorite' && url.searchParams.get('BusStopCode') === '83139') {
+            const payload = JSON.stringify({ Services: [buses, { ...buses, ServiceNo: '20' }] });
+            if (!url.searchParams.get('ServiceNo') && ++sameStopSearches === 1) {
+                releaseOlderFavorite = () => { clearTimeout(releaseTimer); if (!res.writableEnded) res.end(payload); };
+                releaseTimer = setTimeout(releaseOlderFavorite, 5000);
+                return;
+            }
+            res.end(payload);
+            if (url.searchParams.get('ServiceNo') === '20' && releaseOlderFavorite) {
+                setTimeout(releaseOlderFavorite, 150);
+            }
+            return;
         }
         if (mode === 'failure') { res.statusCode = 503; return res.end('{"error":"fixture outage"}'); }
         if (mode === 'malformed') return res.end('{"unexpected":true}');
@@ -147,6 +163,27 @@ async function main() {
         await page.waitForTimeout(100);
         assert.equal(await page.evaluate(() => app.state.currentBusStop), '22222');
         assert.equal(await page.locator('.service-btn[data-service="11"]').count(), 0);
+        // Two different favorite services share one stop. A late response
+        // from the first click must not select its service after the second.
+        await page.evaluate(() => {
+            app.state.favorites.push({ stopCode: '83139', serviceNo: '20' });
+            app.saveFavorites();
+        });
+        mode = 'same-stop-favorite';
+        const firstFavoriteRequest = page.waitForRequest(req => req.url().includes('BusStopCode=83139') && !req.url().includes('ServiceNo='));
+        await page.locator('.favorite-card').getByText('10', { exact: true }).click();
+        const olderRequest = await firstFavoriteRequest;
+        await page.locator('.favorite-card').getByText('20', { exact: true }).click();
+        await page.waitForFunction(() => app.state.currentService === '20' && !app.state.refreshing);
+        await (await olderRequest.response()).finished();
+        await page.waitForTimeout(100);
+        assert.equal(await page.evaluate(() => app.state.currentService), '20');
+        assert.equal(await page.locator('#selectedBus .bus-number').textContent(), 'Bus 20');
+        assert.equal(await page.locator('.service-btn.active').getAttribute('data-service'), '20');
+        await page.evaluate(() => {
+            app.state.favorites = app.state.favorites.filter(f => f.serviceNo !== '20');
+            app.saveFavorites();
+        });
         await context.setOffline(true);
         await page.reload();
         await page.waitForFunction(() => !!window.app);
@@ -155,7 +192,7 @@ async function main() {
         assert.equal(await page.locator('.fav-minutes').count(), 0);
         assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites')).length), 1);
         assert.deepEqual(exceptions, []);
-        console.log('PASS: real Chrome mobile viewport: v8 -> v9 SW upgrade, network-first navigation, offline shell, invalid/expired filtering, live/empty/outage states, favorite and timestamp recovery, resume refresh, late-response isolation; no external API or user profile.');
+        console.log('PASS: real Chrome mobile viewport: v8 -> v9 SW upgrade, network-first navigation, offline shell, invalid/expired filtering, live/empty/outage states, favorite and timestamp recovery, resume refresh, late-response isolation including same-stop favorite switching; no external API or user profile.');
     } finally {
         if (browser) await browser.close();
         await new Promise(resolve => server.close(resolve));

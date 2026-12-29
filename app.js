@@ -571,17 +571,14 @@ class BusTimingApp {
     }
 
     async openFavorite(stopCode, serviceNo) {
-        // 1. Set input and search stop
         this.elements.busStopInput.value = stopCode;
+        const acceptedRequest = await this.searchBusStop();
 
-        // Manually trigger search but wait for it
-        // We need to modify searchBusStop slightly to return the promise
-        await this.searchBusStop();
-
-        // 2. Select the service
-        // Need to wait a bit for DOM to update or check if services loaded
-        if (this.state.currentBusStop === stopCode && this.state.services.some(s => s.ServiceNo === serviceNo)) {
-            this.selectService(serviceNo);
+        // A search superseded by a later click cannot select its old favorite,
+        // even if both favorites share a stop code.
+        if (acceptedRequest !== undefined && acceptedRequest === this.state.searchRequest &&
+            this.state.currentBusStop === stopCode && this.state.services.some(s => s.ServiceNo === serviceNo)) {
+            await this.selectService(serviceNo);
         }
     }
 
@@ -634,6 +631,7 @@ class BusTimingApp {
     // ========================================
 
     async searchBusStop() {
+        const request = ++this.state.searchRequest;
         const busStopCode = this.elements.busStopInput.value.trim();
 
         if (!busStopCode) {
@@ -645,7 +643,6 @@ class BusTimingApp {
             this.showError('Bus stop code must be 5 digits');
             return;
         }
-        const request = ++this.state.searchRequest;
         ++this.state.arrivalsRequest;
         this.state.currentBusStop = null;
         this.state.currentService = null;
@@ -684,6 +681,7 @@ class BusTimingApp {
             this.hideLoading();
             this.showStopInfo(busStopCode, data._isDemo);
             this.showServices(data.Services);
+            return request;
 
         } catch (error) {
             console.error('Search error:', error);

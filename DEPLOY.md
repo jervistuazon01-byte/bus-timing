@@ -34,6 +34,6 @@ These platforms can run `server.js` directly.
 
 ## Arrival and offline-shell review checks
 
-- `npm test` runs deterministic arrival parser, API response, and demo opt-in tests without contacting LTA.
+- `npm test` runs deterministic arrival parser, API response, demo opt-in, and favorite-search race tests without contacting LTA.
 - `node scripts/browser-regression.cjs` uses a disposable Chrome/Chromium profile and a local fixture server. Set `PLAYWRIGHT_MODULE` and `BROWSER_EXECUTABLE` if Playwright and Chrome are installed outside this repository. It checks the pinned v8 baseline's upgrade to v9, network-first navigation, preservation of unrelated caches and favorites, and outage/empty/recovery/resume behavior against mock data. No live credentials or production requests are required.
 - Existing saved favorites and other local storage are not migrated or cleared. An already-open old v8 page may need one additional reopen after the worker update. New navigations on v9 prefer the network, with the installed shell available offline; arrivals remain live-only.

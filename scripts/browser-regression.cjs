@@ -74,6 +74,72 @@ const server = http.createServer((req, res) => {
     }
     res.end(data);
 });
+
+// Use a fresh page with a stopped clock. Keep the real date parser, DOM,
+// selection handlers and refresh intervals, substituting only API responses.
+async function checkDisplayTimers(browser, origin) {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+    await page.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const start = Date.parse('2026-12-29T09:00:00+08:00');
+    await page.clock.install({ time: start });
+    await page.clock.pauseAt(start + 60000);
+    await page.goto(origin);
+    const original = await page.evaluate(async () => {
+        window.requests = { stops: 0, selected: 0 };
+        LTA_API.request = async (url, params) => {
+            if (url !== '/api/bus-arrival') return { value: [] };
+            if (params.ServiceNo) requests.selected++;
+            else requests.stops++;
+            const slow = params.BusStopCode.startsWith('2');
+            if (slow) await new Promise(resolve => setTimeout(resolve, 11000));
+            const bus = (ms, Load) => ({ EstimatedArrival: new Date(Date.now() + ms).toISOString(), Load });
+            return { Services: [{ ServiceNo: '10', NextBus: bus(slow ? 180000 : 2000, 'SEA'),
+                NextBus2: bus(slow ? 240000 : 3000, 'LSD') }, { ServiceNo: '20' }] };
+        };
+        app.state.favorites = [{ stopCode: '83139', serviceNo: '10' }];
+        await app.refreshFavoriteTimings();
+        await app.openFavorite('83139', '10');
+        window.removeButton = document.querySelector('.remove-fav-btn');
+        removeButton.focus();
+        return { requests, updated: app.state.updatedAt, stamp: document.querySelector('#lastUpdated').textContent };
+    });
+    const selected = page.locator('#arrivalsList .arrival-time');
+    const favorites = page.locator('.fav-minutes');
+    await page.clock.runFor(2000);
+    assert.deepEqual(await selected.allTextContents(), ['Arr', 'Arr']);
+    assert.deepEqual(await favorites.allTextContents(), ['Arr', 'Arr']);
+    await page.clock.runFor(1);
+    assert.deepEqual(await selected.allTextContents(), ['Arr']);
+    assert.deepEqual(await favorites.allTextContents(), ['Arr']);
+    assert.equal(await page.locator('.arrival-label').textContent(), 'Next Bus');
+    assert.equal(await page.locator('.fav-crowd-dot.crowd-red').count(), 1);
+    await page.clock.runFor(1000);
+    assert.equal(await page.locator('.arrival-label').textContent(), 'No arrivals');
+    assert.equal(await page.locator('.fav-empty').textContent(), 'No arrivals');
+    assert.equal(await page.locator('.fav-status').textContent(), 'Live');
+    assert.equal(await page.locator('.eta-time, .fav-clock, .fav-crowd-dot').count(), 0);
+    assert.ok(await page.evaluate(() => document.activeElement === removeButton && removeButton.isConnected));
+    assert.deepEqual(await page.evaluate(() => ({ requests, updated: app.state.updatedAt,
+        stamp: document.querySelector('#lastUpdated').textContent })), original);
+    assert.equal(await page.locator('.service-btn').count(), 2);
+    assert.equal(await page.locator('.service-btn.active').getAttribute('data-service'), '10');
+
+    // The first auto-refresh falls during the third 11-second chunk.
+    await page.evaluate(() => {
+        requests.stops = requests.selected = 0;
+        app.state.favorites = Array.from({ length: 11 }, (_, i) => ({ stopCode: String(20000 + i), serviceNo: '10' }));
+        app.refreshFavoriteTimings();
+    });
+    await page.clock.runFor(33000);
+    assert.deepEqual(await page.locator('.fav-status').allTextContents(), Array(11).fill('Live'));
+    assert.deepEqual(await page.evaluate(() => requests), { stops: 11, selected: 1 });
+    assert.deepEqual(errors, []);
+    await page.close();
+    console.log('PASS: fake clock, ETA and ETA+1 ms, next bus and crowd promotion, no extra arrival requests, stable timestamp and focus, 11 slow stops plus independent selected-service poll.');
+}
+
 async function main() {
     let browser;
     try {
@@ -109,6 +175,12 @@ async function main() {
         await page.reload();
         await page.locator('#fixture-network-marker').waitFor({ state: 'attached' });
         assert.ok(await page.locator('script[src="api.js?v=5"]').count());
+        const installedApp = await page.evaluate(async () => {
+            const url = document.querySelector('script[src^="app.js?"]').src;
+            const cached = await (await caches.open('sg-bus-v9')).match(url);
+            return cached?.text();
+        });
+        assert.ok(installedApp === fs.readFileSync(path.join(root, 'app.js'), 'utf8'), 'v9 caches the exact app script loaded by the new shell');
         await page.waitForFunction(() => !!window.app && document.querySelector('.fav-minutes')?.textContent === '3');
         assert.equal(await page.locator('.fav-minutes').count(), 1);
         assert.equal(await page.locator('.fav-status').textContent(), 'Live');
@@ -193,6 +265,7 @@ async function main() {
         assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites')).length), 1);
         assert.deepEqual(exceptions, []);
         console.log('PASS: real Chrome mobile viewport: v8 -> v9 SW upgrade, network-first navigation, offline shell, invalid/expired filtering, live/empty/outage states, favorite and timestamp recovery, resume refresh, late-response isolation including same-stop favorite switching; no external API or user profile.');
+        await checkDisplayTimers(browser, origin);
     } finally {
         if (browser) await browser.close();
         await new Promise(resolve => server.close(resolve));

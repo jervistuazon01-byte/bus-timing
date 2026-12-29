@@ -67,6 +67,7 @@ class BusTimingApp {
             searchRequest: 0,
             arrivalsRequest: 0,
             favoritesRequest: 0,
+            favoritesRefreshing: false,
             favTimings: {},
             favStatus: {},
             serviceUpdatedAt: {},
@@ -447,17 +448,33 @@ class BusTimingApp {
     }
 
     renderFavorites() {
-        const sortedFavs = [...this.state.favorites];
+        clearTimeout(this.favoriteDisplayTimer);
+        const { favorites } = this.state;
 
-        if (sortedFavs.length === 0) {
+        if (favorites.length === 0) {
+            this.elements.favoritesGrid.innerHTML = '';
             this.elements.favoritesSection.classList.add('hidden');
             return;
         }
 
-        this.elements.favoritesGrid.innerHTML = sortedFavs.map((fav, index) => {
+        this.elements.favoritesGrid.innerHTML = favorites.map((fav, index) => `
+            <div class="favorite-card animate-in" onclick="app.openFavorite('${fav.stopCode}', '${fav.serviceNo}')" style="animation-delay: ${index * 0.05}s">
+                <button class="remove-fav-btn" onclick="app.removeFavorite('${fav.stopCode}', '${fav.serviceNo}', event)">✕</button>
+                <div class="fav-main"></div>
+            </div>
+        `).join('');
+        this.renderFavoriteTimes();
+        this.elements.favoritesSection.classList.remove('hidden');
+    }
+
+    // A local time change must leave the card and its remove button in place.
+    renderFavoriteTimes() {
+        const now = Date.now();
+        const displayed = [];
+        const rows = this.elements.favoritesGrid.querySelectorAll('.fav-main');
+        this.state.favorites.forEach((fav, index) => {
             const key = `${fav.stopCode}_${fav.serviceNo}`;
             const status = this.state.favStatus[key] || 'Checking';
-            const now = Date.now();
             const buses = (this.state.favTimings[key] || [])
                 .map(bus => ({ bus, arrival: LTA_API.parseArrivalTime(bus.EstimatedArrival, now) }))
                 .filter(entry => entry.arrival !== null);
@@ -467,6 +484,7 @@ class BusTimingApp {
 
             if (buses.length > 0) {
                 timingsHtml = buses.slice(0, 3).map(({ bus, arrival }) => {
+                    displayed.push(bus);
                     const minutes = arrival.replace(' min', '');
                     const clockTime = LTA_API.formatTime(bus.EstimatedArrival);
                     const isArriving = arrival === 'Arr';
@@ -486,31 +504,31 @@ class BusTimingApp {
                 }
             }
 
-            return `
-                <div class="favorite-card animate-in" onclick="app.openFavorite('${fav.stopCode}', '${fav.serviceNo}')" style="animation-delay: ${index * 0.05}s">
-                    <button class="remove-fav-btn" onclick="app.removeFavorite('${fav.stopCode}', '${fav.serviceNo}', event)">✕</button>
-                    <div class="fav-main">
-                        <div class="fav-info-group">
-                            <div class="fav-service">${fav.serviceNo}</div>
-                            <div class="fav-stop">Stop ${fav.stopCode}</div>
-                            <small class="fav-status">${status}</small>
-                        </div>
-                        <div class="fav-timings-group">
-                            ${timingsHtml}
-                        </div>
-                        ${crowdClass ? `<span class="crowd-dot-sm fav-crowd-dot ${crowdClass}" aria-label="Crowd level"></span>` : ''}
-                    </div>
+            rows[index].innerHTML = `
+                <div class="fav-info-group">
+                    <div class="fav-service">${fav.serviceNo}</div>
+                    <div class="fav-stop">Stop ${fav.stopCode}</div>
+                    <small class="fav-status">${status}</small>
                 </div>
+                <div class="fav-timings-group">${timingsHtml}</div>
+                ${crowdClass ? `<span class="crowd-dot-sm fav-crowd-dot ${crowdClass}" aria-label="Crowd level"></span>` : ''}
             `;
-        }).join('');
-
-        this.elements.favoritesSection.classList.remove('hidden');
+        });
+        this.favoriteDisplayTimer = this.nextDisplayTimer(displayed, now, () => this.renderFavoriteTimes());
     }
 
     async refreshFavoriteTimings() {
         if (this.state.favorites.length === 0) return;
         const request = ++this.state.favoritesRequest;
+        this.state.favoritesRefreshing = true;
+        try {
+            await this.fetchFavoriteTimings(request);
+        } finally {
+            if (request === this.state.favoritesRequest) this.state.favoritesRefreshing = false;
+        }
+    }
 
+    async fetchFavoriteTimings(request) {
         // Fetch each favorite's timing
         // We do it stop by stop to be efficient if multiple services are at same stop
         const stopGroups = {};
@@ -766,14 +784,28 @@ class BusTimingApp {
     // Arrivals Display
     // ========================================
 
+    // parseArrivalTime floors minutes and includes the exact ETA in "Arr".
+    // Wake once for the first change among the visible buses, even after a slow render.
+    nextDisplayTimer(buses, now, render) {
+        if (!buses.length) return null;
+        let next = Infinity;
+        for (const bus of buses) {
+            const remaining = LTA_API.parseArrivalTimestamp(bus.EstimatedArrival) - now;
+            next = Math.min(next, now + (remaining % 60000) + 1);
+        }
+        return setTimeout(render, Math.max(0, next - Date.now()));
+    }
+
     async showArrivals(serviceNo) {
-        // Find service data
-        const service = this.state.services.find(s => s.ServiceNo === serviceNo);
-
-        // Update header
         this.elements.selectedBus.querySelector('.bus-number').textContent = `Bus ${serviceNo}`;
+        this.renderArrivalTimes(serviceNo);
+        this.updateTimestamp();
+        this.elements.arrivalsSection.classList.remove('hidden');
+    }
 
-        // Render arrival cards
+    renderArrivalTimes(serviceNo) {
+        clearTimeout(this.arrivalDisplayTimer);
+        const service = this.state.services.find(s => s.ServiceNo === serviceNo);
         const now = Date.now();
         const arrivals = this.state.stale || this.state.refreshing ? [] :
             [service?.NextBus, service?.NextBus2, service?.NextBus3]
@@ -822,11 +854,9 @@ class BusTimingApp {
             }).join('');
         }
 
-        // Update timestamp
-        this.updateTimestamp();
-
-        // Show section
-        this.elements.arrivalsSection.classList.remove('hidden');
+        this.arrivalDisplayTimer = this.nextDisplayTimer(arrivals.map(a => a.data), now, () => {
+            if (serviceNo === this.state.currentService) this.renderArrivalTimes(serviceNo);
+        });
     }
 
     updateTimestamp() {
@@ -902,9 +932,9 @@ class BusTimingApp {
     }
 
     startGlobalRefresh() {
-        // Refresh favorites every 30s regardless of view
+        // Let slow batches finish. Only explicit refreshes can supersede them.
         setInterval(() => {
-            if (this.state.favorites.length > 0) {
+            if (this.state.favorites.length > 0 && !this.state.favoritesRefreshing) {
                 this.refreshFavoriteTimings();
             }
         }, 30000);
@@ -939,6 +969,7 @@ class BusTimingApp {
     }
 
     hideSections() {
+        clearTimeout(this.arrivalDisplayTimer);
         this.elements.stopInfo.classList.add('hidden');
         this.elements.servicesSection.classList.add('hidden');
         this.elements.arrivalsSection.classList.add('hidden');

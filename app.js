@@ -61,6 +61,15 @@ class BusTimingApp {
             currentBusStop: null,
             currentService: null,
             services: [],
+            updatedAt: null,
+            stale: false,
+            refreshing: false,
+            searchRequest: 0,
+            arrivalsRequest: 0,
+            favoritesRequest: 0,
+            favTimings: {},
+            favStatus: {},
+            serviceUpdatedAt: {},
             autoRefreshInterval: null,
             favorites: [], // Array of { stopCode, serviceNo }
             theme: localStorage.getItem('theme') || 'dark',
@@ -187,7 +196,7 @@ class BusTimingApp {
 
         try {
             // Test with a common bus stop (e.g., VivoCity: 14141 or similar, using 83139 from placeholder)
-            await LTA_API.getBusArrival('83139', '', { allowDemoFallback: false });
+            await LTA_API.getBusArrival('83139', '', { demo: false });
 
             // Success
             this.hideApiKeyModal();
@@ -216,12 +225,12 @@ class BusTimingApp {
     }
 
     clearApiKey() {
-        if (confirm('Clear your API key? The app will revert to Demo Mode.')) {
+        if (confirm('Clear your API key? Live data will use the server key if configured.')) {
             LTA_API.setApiKey(null);
             this.elements.apiKeyInput.value = '';
             this.hideApiKeyModal();
 
-            // Refresh to go back to demo mode
+            // Retry live data with the server key if configured.
             if (this.state.currentBusStop) {
                 this.searchBusStop();
             }
@@ -399,6 +408,7 @@ class BusTimingApp {
 
         this.saveFavorites();
         this.updateFavoriteBtn();
+        if (index === -1) this.refreshFavoriteTimings();
     }
 
     removeFavorite(stopCode, serviceNo, event) {
@@ -445,14 +455,18 @@ class BusTimingApp {
         }
 
         this.elements.favoritesGrid.innerHTML = sortedFavs.map((fav, index) => {
-            const buses = (this.state.favTimings || {})[`${fav.stopCode}_${fav.serviceNo}`] || [];
+            const key = `${fav.stopCode}_${fav.serviceNo}`;
+            const status = this.state.favStatus[key] || 'Checking';
+            const now = Date.now();
+            const buses = (this.state.favTimings[key] || [])
+                .map(bus => ({ bus, arrival: LTA_API.parseArrivalTime(bus.EstimatedArrival, now) }))
+                .filter(entry => entry.arrival !== null);
 
-            let timingsHtml = '<span class="fav-empty">--</span>';
+            let timingsHtml = `<span class="fav-empty">${status === 'Live' ? 'No arrivals' : '--'}</span>`;
             let crowdClass = '';
 
             if (buses.length > 0) {
-                timingsHtml = buses.slice(0, 3).map(bus => {
-                    const arrival = LTA_API.parseArrivalTime(bus.EstimatedArrival) || '--';
+                timingsHtml = buses.slice(0, 3).map(({ bus, arrival }) => {
                     const minutes = arrival.replace(' min', '');
                     const clockTime = LTA_API.formatTime(bus.EstimatedArrival);
                     const isArriving = arrival === 'Arr';
@@ -466,8 +480,8 @@ class BusTimingApp {
                 }).join('');
 
                 // Use the crowd info of the first bus for the indicator
-                if (buses[0].Load) {
-                    const crowd = LTA_API.getCrowdInfo(buses[0].Load);
+                if (buses[0].bus.Load) {
+                    const crowd = LTA_API.getCrowdInfo(buses[0].bus.Load);
                     crowdClass = crowd.cssClass;
                 }
             }
@@ -479,6 +493,7 @@ class BusTimingApp {
                         <div class="fav-info-group">
                             <div class="fav-service">${fav.serviceNo}</div>
                             <div class="fav-stop">Stop ${fav.stopCode}</div>
+                            <small class="fav-status">${status}</small>
                         </div>
                         <div class="fav-timings-group">
                             ${timingsHtml}
@@ -494,6 +509,7 @@ class BusTimingApp {
 
     async refreshFavoriteTimings() {
         if (this.state.favorites.length === 0) return;
+        const request = ++this.state.favoritesRequest;
 
         // Fetch each favorite's timing
         // We do it stop by stop to be efficient if multiple services are at same stop
@@ -501,38 +517,56 @@ class BusTimingApp {
         this.state.favorites.forEach(f => {
             if (!stopGroups[f.stopCode]) stopGroups[f.stopCode] = [];
             stopGroups[f.stopCode].push(f.serviceNo);
+            const key = `${f.stopCode}_${f.serviceNo}`;
+            this.state.favTimings[key] = [];
+            this.state.favStatus[key] = 'Checking';
         });
+        this.renderFavorites();
 
-        const newTimings = { ...(this.state.favTimings || {}) };
+        const newTimings = {};
+        const newStatus = {};
         const stopCodes = Object.keys(stopGroups);
         const chunkSize = 5;
 
         for (let i = 0; i < stopCodes.length; i += chunkSize) {
+            if (request !== this.state.favoritesRequest) return;
             const chunk = stopCodes.slice(i, i + chunkSize);
 
             await Promise.all(chunk.map(async (stopCode) => {
                 try {
                     const data = await LTA_API.getBusArrival(stopCode);
+                    for (const serviceNo of stopGroups[stopCode]) {
+                        const key = `${stopCode}_${serviceNo}`;
+                        newTimings[key] = [];
+                        newStatus[key] = 'Live';
+                    }
                     if (data && data.Services) {
                         data.Services.forEach(s => {
                             if (stopGroups[stopCode].includes(s.ServiceNo)) {
                                 // Store array of valid next buses
                                 const nextBuses = [];
-                                if (s.NextBus && s.NextBus.EstimatedArrival) nextBuses.push(s.NextBus);
-                                if (s.NextBus2 && s.NextBus2.EstimatedArrival) nextBuses.push(s.NextBus2);
-                                if (s.NextBus3 && s.NextBus3.EstimatedArrival) nextBuses.push(s.NextBus3);
+                                for (const bus of [s.NextBus, s.NextBus2, s.NextBus3]) {
+                                    if (bus && LTA_API.parseArrivalTime(bus.EstimatedArrival) !== null) nextBuses.push(bus);
+                                }
 
                                 newTimings[`${stopCode}_${s.ServiceNo}`] = nextBuses;
                             }
                         });
                     }
                 } catch (err) {
+                    for (const serviceNo of stopGroups[stopCode]) {
+                        const key = `${stopCode}_${serviceNo}`;
+                        newTimings[key] = [];
+                        newStatus[key] = 'Unavailable';
+                    }
                     console.warn(`Failed to refresh fav timings for stop ${stopCode}:`, err);
                 }
             }));
         }
 
+        if (request !== this.state.favoritesRequest) return;
         this.state.favTimings = newTimings;
+        this.state.favStatus = newStatus;
         this.renderFavorites();
     }
 
@@ -546,7 +580,7 @@ class BusTimingApp {
 
         // 2. Select the service
         // Need to wait a bit for DOM to update or check if services loaded
-        if (this.state.services.length > 0) {
+        if (this.state.currentBusStop === stopCode && this.state.services.some(s => s.ServiceNo === serviceNo)) {
             this.selectService(serviceNo);
         }
     }
@@ -611,6 +645,16 @@ class BusTimingApp {
             this.showError('Bus stop code must be 5 digits');
             return;
         }
+        const request = ++this.state.searchRequest;
+        ++this.state.arrivalsRequest;
+        this.state.currentBusStop = null;
+        this.state.currentService = null;
+        this.state.services = [];
+        this.state.serviceUpdatedAt = {};
+        this.state.updatedAt = null;
+        this.state.stale = false;
+        this.state.refreshing = false;
+        this.elements.autoRefreshStatus.textContent = 'Checking live data';
 
         this.showLoading();
         this.hideError();
@@ -618,9 +662,11 @@ class BusTimingApp {
 
         try {
             const data = await LTA_API.getBusArrival(busStopCode);
+            if (request !== this.state.searchRequest) return;
 
             if (!data.Services || data.Services.length === 0) {
-                this.showError('No bus services found for this stop. Please check the bus stop code.');
+                this.elements.autoRefreshStatus.textContent = 'Live response: no services';
+                this.showError('No services currently available at this stop.');
                 return;
             }
 
@@ -631,6 +677,8 @@ class BusTimingApp {
             this.state.currentBusStop = busStopCode;
             this.state.services = data.Services;
             this.state.isDemo = data._isDemo || false;
+            this.state.updatedAt = data._updatedAt;
+            this.state.serviceUpdatedAt = Object.fromEntries(data.Services.map(s => [s.ServiceNo, data._updatedAt]));
 
             // Show results
             this.hideLoading();
@@ -639,7 +687,9 @@ class BusTimingApp {
 
         } catch (error) {
             console.error('Search error:', error);
-            this.showError(error.message || 'Failed to fetch bus arrival data');
+            if (request !== this.state.searchRequest) return;
+            this.elements.autoRefreshStatus.textContent = 'Live data unavailable';
+            this.showError('Live bus data unavailable. Please try again.');
         }
     }
 
@@ -656,6 +706,7 @@ class BusTimingApp {
             this.elements.autoRefreshStatus.style.color = 'var(--warning)';
         } else {
             this.elements.autoRefreshStatus.style.color = '';
+            this.elements.autoRefreshStatus.textContent = 'Live data';
         }
     }
 
@@ -687,16 +738,24 @@ class BusTimingApp {
     }
 
     async selectService(serviceNo) {
+        if (!this.state.currentBusStop || !this.state.services.some(s => s.ServiceNo === serviceNo)) return;
+        const stopCode = this.state.currentBusStop;
         // Update UI
         this.elements.servicesGrid.querySelectorAll('.service-btn').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.service === serviceNo);
         });
 
         // Update state
+        ++this.state.arrivalsRequest;
         this.state.currentService = serviceNo;
+        this.state.updatedAt = this.state.serviceUpdatedAt[serviceNo] ?? null;
+        this.state.refreshing = false;
+        this.state.stale = false;
 
+        this.updateFavoriteBtn();
         // Show arrivals
-        await this.showArrivals(serviceNo);
+        await this.refreshArrivals();
+        if (this.state.currentBusStop !== stopCode || this.state.currentService !== serviceNo) return;
 
         // Update favorite button state
         this.updateFavoriteBtn();
@@ -713,33 +772,29 @@ class BusTimingApp {
         // Find service data
         const service = this.state.services.find(s => s.ServiceNo === serviceNo);
 
-        if (!service) {
-            this.showError('Service data not found');
-            return;
-        }
-
         // Update header
         this.elements.selectedBus.querySelector('.bus-number').textContent = `Bus ${serviceNo}`;
 
         // Render arrival cards
-        const arrivals = [
-            { data: service.NextBus, label: 'Next Bus' },
-            { data: service.NextBus2, label: '2nd Bus' },
-            { data: service.NextBus3, label: '3rd Bus' }
-        ].filter(a => a.data && a.data.EstimatedArrival);
+        const now = Date.now();
+        const arrivals = this.state.stale || this.state.refreshing ? [] :
+            [service?.NextBus, service?.NextBus2, service?.NextBus3]
+                .filter(Boolean)
+                .map(data => ({ data, arrivalTime: LTA_API.parseArrivalTime(data.EstimatedArrival, now) }))
+                .filter(a => a.arrivalTime !== null)
+                .map((entry, i) => ({ ...entry, label: ['Next Bus', '2nd Bus', '3rd Bus'][i] }));
 
         if (arrivals.length === 0) {
             this.elements.arrivalsList.innerHTML = `
                 <div class="arrival-card">
                     <div class="arrival-info">
-                        <span class="arrival-label">No buses</span>
+                        <span class="arrival-label">${this.state.stale ? 'Live arrivals unavailable' : this.state.refreshing ? 'Checking live arrivals' : 'No arrivals'}</span>
                         <span class="arrival-time">--</span>
                     </div>
                 </div>
             `;
         } else {
-            this.elements.arrivalsList.innerHTML = arrivals.map(({ data, label }, index) => {
-                const arrivalTime = LTA_API.parseArrivalTime(data.EstimatedArrival);
+            this.elements.arrivalsList.innerHTML = arrivals.map(({ data, label, arrivalTime }, index) => {
                 const formattedTime = LTA_API.formatTime(data.EstimatedArrival);
                 const crowd = LTA_API.getCrowdInfo(data.Load);
                 const busType = LTA_API.getBusType(data.Type);
@@ -777,37 +832,50 @@ class BusTimingApp {
     }
 
     updateTimestamp() {
-        const now = new Date();
-        const timeStr = now.toLocaleTimeString('en-SG', {
+        const time = this.state.updatedAt;
+        const previous = Number.isFinite(time) ? new Date(time).toLocaleTimeString('en-SG', {
             hour: '2-digit',
             minute: '2-digit',
             second: '2-digit'
-        });
-        this.elements.lastUpdated.textContent = `Last updated: ${timeStr}`;
+        }) : null;
+        const suffix = previous ? ` | Last successful update: ${previous}` : '';
+        this.elements.lastUpdated.textContent = this.state.stale
+            ? `Unavailable${suffix}` : this.state.refreshing
+                ? `Refreshing${suffix}` : previous ? `Last updated: ${previous}` : 'No successful update';
+        this.elements.autoRefreshStatus.textContent = this.state.stale
+            ? 'Live data unavailable' : this.state.refreshing
+                ? 'Checking live data' : 'Live data - auto-refresh every 30s';
     }
 
     async refreshArrivals() {
-        if (!this.state.currentBusStop || !this.state.currentService) return;
+        const { currentBusStop, currentService } = this.state;
+        if (!currentBusStop || !currentService || this.state.refreshing) return;
+        const request = ++this.state.arrivalsRequest;
+        this.state.refreshing = true;
+        this.state.stale = false;
+        const icon = this.elements.refreshBtn.querySelector('svg');
+        icon.style.animation = 'spin 0.5s linear';
+        await this.showArrivals(currentService);
 
         try {
-            // Add spin animation to refresh button
-            this.elements.refreshBtn.querySelector('svg').style.animation = 'spin 0.5s linear';
-
-            const data = await LTA_API.getBusArrival(this.state.currentBusStop, this.state.currentService);
-
-            if (data.Services && data.Services.length > 0) {
-                this.state.services = data.Services;
-                await this.showArrivals(this.state.currentService);
-            }
-
-            // Remove spin animation
-            setTimeout(() => {
-                this.elements.refreshBtn.querySelector('svg').style.animation = '';
-            }, 500);
+            const data = await LTA_API.getBusArrival(currentBusStop, currentService);
+            if (request !== this.state.arrivalsRequest) return;
+            // Keep the other service choices when the endpoint returns just one.
+            const service = data.Services.find(s => s.ServiceNo === currentService) || { ServiceNo: currentService };
+            this.state.services = this.state.services.map(s => s.ServiceNo === currentService ? service : s);
+            this.state.updatedAt = data._updatedAt;
+            this.state.serviceUpdatedAt[currentService] = data._updatedAt;
 
         } catch (error) {
+            if (request !== this.state.arrivalsRequest) return;
+            this.state.stale = true;
             console.error('Refresh error:', error);
-            // Don't show error on auto-refresh failures
+        } finally {
+            if (request === this.state.arrivalsRequest) {
+                this.state.refreshing = false;
+                icon.style.animation = '';
+                await this.showArrivals(currentService);
+            }
         }
     }
 
@@ -824,7 +892,7 @@ class BusTimingApp {
             this.refreshArrivals();
         }, 30000);
 
-        this.elements.autoRefreshStatus.textContent = 'Auto-refresh: ON (30s)';
+        this.updateTimestamp();
         this.elements.autoRefreshStatus.style.color = '';
     }
 
@@ -881,9 +949,7 @@ class BusTimingApp {
 
     retryLastAction() {
         this.hideError();
-        if (this.state.currentBusStop) {
-            this.searchBusStop();
-        }
+        this.searchBusStop();
     }
 }
 

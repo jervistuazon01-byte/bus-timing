@@ -68,11 +68,15 @@ const LTA_API = {
             headers['AccountKey'] = apiKey;
         }
 
+        // Avoid leaving the live UI indefinitely in a checking state on a bad connection.
+        const controller = apiUrl === '/api/bus-arrival' ? new AbortController() : null;
+        const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
         try {
             const response = await fetch(fullUrl, {
                 method: 'GET',
                 headers: headers,
-                cache: 'no-store'
+                cache: 'no-store',
+                ...(controller ? { signal: controller.signal } : {})
             });
 
             if (!response.ok) {
@@ -99,6 +103,8 @@ const LTA_API = {
             console.error('API Request failed:', error);
             // Re-throw so app.js can handle it
             throw error;
+        } finally {
+            if (timeout !== null) clearTimeout(timeout);
         }
     },
 
@@ -163,29 +169,19 @@ const LTA_API = {
     },
 
     /**
-     * Get bus arrival times - tries real API first, falls back to demo
+     * Get live bus arrivals. Demo requires explicit opt-in.
      */
     async getBusArrival(busStopCode, serviceNo = '', options = {}) {
-        const { allowDemoFallback = true } = options;
-        try {
-            const data = await this.request('/api/bus-arrival', {
-                BusStopCode: busStopCode,
-                ServiceNo: serviceNo
-            });
-
-            // Check if we got valid data
-            if (data && data.Services && data.Services.length > 0) {
-                return data;
-            }
-            throw new Error('No services found');
-        } catch (error) {
-            console.log('API failed, using demo mode:', error.message);
-            if (!allowDemoFallback) {
-                throw error;
-            }
-            // Return demo data with dynamic times
-            return this.getDemoData(busStopCode);
+        if (options.demo === true) return this.getDemoData(busStopCode);
+        const data = await this.request('/api/bus-arrival', {
+            BusStopCode: busStopCode,
+            ServiceNo: serviceNo
+        });
+        if (!data || !Array.isArray(data.Services) || data.Services.some(service =>
+            !service || typeof service.ServiceNo !== 'string' || !/^[A-Za-z0-9]{1,10}$/.test(service.ServiceNo))) {
+            throw new Error('Invalid live arrival response');
         }
+        return { ...data, _isDemo: false, _updatedAt: Date.now() };
     },
 
     /**
@@ -196,6 +192,7 @@ const LTA_API = {
         const now = Date.now();
         const demo = JSON.parse(JSON.stringify(this.demoData));
         demo.BusStopCode = busStopCode;
+        demo._updatedAt = now;
         demo._isDemo = true; // Flag to show demo indicator
 
         demo.Services.forEach((service, i) => {
@@ -217,14 +214,9 @@ const LTA_API = {
      * Parse arrival time and return minutes until arrival
      * @param {string} estimatedArrival - ISO datetime string
      */
-    parseArrivalTime(estimatedArrival) {
-        if (!estimatedArrival) {
-            return null;
-        }
-
-        const arrivalTime = new Date(estimatedArrival);
-        const now = new Date();
-        const diffMs = arrivalTime - now;
+    parseArrivalTime(estimatedArrival, now = Date.now()) {
+        const diffMs = this.parseArrivalTimestamp(estimatedArrival) - now;
+        if (!Number.isFinite(diffMs) || diffMs < 0) return null;
         const diffMins = Math.floor(diffMs / 60000);
 
         if (diffMins <= 0) {
@@ -236,16 +228,26 @@ const LTA_API = {
         }
     },
 
+    parseArrivalTimestamp(estimatedArrival) {
+        if (typeof estimatedArrival !== 'string') return NaN;
+        const match = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(estimatedArrival);
+        if (!match) return NaN;
+        const [, year, month, day] = match.map(Number);
+        if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return NaN;
+        return Date.parse(estimatedArrival);
+    },
+
     /**
      * Format estimated arrival time to 12-hour format with AM/PM
      * @param {string} estimatedArrival - ISO datetime string
      */
     formatTime(estimatedArrival) {
-        if (!estimatedArrival) {
+        const timestamp = this.parseArrivalTimestamp(estimatedArrival);
+        if (!Number.isFinite(timestamp)) {
             return '--:--';
         }
 
-        const date = new Date(estimatedArrival);
+        const date = new Date(timestamp);
         return date.toLocaleTimeString('en-SG', {
             hour: 'numeric',
             minute: '2-digit',

@@ -1,0 +1,164 @@
+// Optional real-browser regression with isolated loopback fixture and profile.
+// Set PLAYWRIGHT_MODULE to a trusted local Playwright module, if not installed
+// here, and BROWSER_EXECUTABLE to a local Chrome/Chromium binary if necessary.
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const root = path.join(__dirname, '..');
+const files = {
+    '/index.html': 'text/html; charset=utf-8',
+    '/api.js': 'application/javascript',
+    '/app.js': 'application/javascript',
+    '/service-worker.js': 'application/javascript',
+    '/style.css': 'text/css',
+    '/minimal-ui.css': 'text/css',
+    '/icon.png': 'image/png',
+    '/manifest.json': 'application/json',
+};
+const baseline = Object.fromEntries(Object.keys(files).map(file => [file,
+    execFileSync('git', ['show', `3a6f0001f18d52432f8f70e0e06b98bbbf9562a9:${file.slice(1)}`], { cwd: root })
+]));
+let oldVersion = true;
+let mode = 'ok';
+let navigationMarker = '';
+let calls = 0;
+const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    res.setHeader('Cache-Control', 'no-store');
+    if (url.pathname === '/api/bus-stops') {
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({ value: [] }));
+    }
+    if (url.pathname === '/api/bus-arrival') {
+        calls++;
+        res.setHeader('Content-Type', 'application/json');
+        const future = new Date(Date.now() + 210000).toISOString();
+        const expired = new Date(Date.now() - 5000).toISOString();
+        const buses = { ServiceNo: '10', NextBus: { EstimatedArrival: expired },
+            NextBus2: { EstimatedArrival: 'garbage' },
+            NextBus3: { EstimatedArrival: future, Load: 'SEA', Type: 'SD' } };
+        if (mode === 'race') {
+            const stop = url.searchParams.get('BusStopCode');
+            if (stop === '11111') return setTimeout(() => res.end(JSON.stringify({ Services: [{ ...buses, ServiceNo: '11' }] })), 500);
+            if (stop === '22222') return res.end(JSON.stringify({ Services: [{ ...buses, ServiceNo: '22' }] }));
+        }
+        if (mode === 'failure') { res.statusCode = 503; return res.end('{"error":"fixture outage"}'); }
+        if (mode === 'malformed') return res.end('{"unexpected":true}');
+        return res.end(JSON.stringify({ Services: mode === 'empty' ? [] : [buses] }));
+    }
+    const file = url.pathname === '/' ? '/index.html' : url.pathname;
+    if (!Object.hasOwn(files, file)) { res.statusCode = 404; return res.end(); }
+    res.setHeader('Content-Type', files[file]);
+    let data = oldVersion ? baseline[file] : fs.readFileSync(path.join(root, file.slice(1)));
+    if (file === '/index.html' && navigationMarker && !oldVersion) {
+        data = data.toString().replace('</body>', `<div id="fixture-network-marker">${navigationMarker}</div></body>`);
+    }
+    res.end(data);
+});
+async function main() {
+    let browser;
+    try {
+        await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+        const origin = `http://127.0.0.1:${server.address().port}`;
+        browser = await chromium.launch({ headless: true,
+            ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}),
+            args: ['--disable-background-networking'] });
+        const context = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'allow' });
+        await context.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
+        const page = await context.newPage();
+        const exceptions = [];
+        page.on('pageerror', error => exceptions.push(error.message));
+        await page.goto(origin);
+        await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+        assert.ok(await page.evaluate(async () => (await caches.keys()).includes('sg-bus-v8')));
+        await page.evaluate(async () => {
+            await caches.open('fixture-unrelated-cache');
+            localStorage.setItem('favorites', JSON.stringify([{ stopCode: '83139', serviceNo: '10' }]));
+        });
+        oldVersion = false;
+        await page.evaluate(async () => {
+            const changed = new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
+            await (await navigator.serviceWorker.ready).update();
+            await changed;
+        });
+        await page.waitForFunction(async () => {
+            const keys = await caches.keys();
+            return keys.includes('sg-bus-v9') && !keys.includes('sg-bus-v8');
+        });
+        assert.ok(await page.evaluate(async () => (await caches.keys()).includes('fixture-unrelated-cache')));
+        navigationMarker = 'new shell reached network';
+        await page.reload();
+        await page.locator('#fixture-network-marker').waitFor({ state: 'attached' });
+        assert.ok(await page.locator('script[src="api.js?v=5"]').count());
+        await page.waitForFunction(() => !!window.app && document.querySelector('.fav-minutes')?.textContent === '3');
+        assert.equal(await page.locator('.fav-minutes').count(), 1);
+        assert.equal(await page.locator('.fav-status').textContent(), 'Live');
+        await page.locator('#busStopInput').fill('83139');
+        await page.locator('#searchBtn').click();
+        await page.locator('.service-btn[data-service="10"]').click();
+        await page.waitForFunction(() => document.querySelector('#arrivalsList .arrival-time')?.textContent === '3 min');
+        assert.equal(await page.locator('#arrivalsList .arrival-card').count(), 1);
+        assert.equal(await page.locator('#arrivalsList .arrival-label').textContent(), 'Next Bus');
+        const successful = await page.locator('#lastUpdated').textContent();
+        assert.match(successful, /^Last updated: /);
+        const beforeFailure = await page.evaluate(() => app.state.updatedAt);
+        mode = 'failure';
+        await page.locator('#refreshBtn').click();
+        await page.locator('#arrivalsList').getByText('Live arrivals unavailable').waitFor();
+        assert.equal(await page.evaluate(() => app.state.updatedAt), beforeFailure);
+        assert.match(await page.locator('#lastUpdated').textContent(), /^Unavailable \| Last successful update:/);
+        assert.equal(await page.locator('#autoRefreshStatus').textContent(), 'Live data unavailable');
+        await page.locator('#refreshFavBtn').click();
+        await page.waitForFunction(() => document.querySelector('.fav-status')?.textContent === 'Unavailable');
+        assert.equal(await page.locator('.fav-minutes').count(), 0);
+        mode = 'empty';
+        await page.locator('#refreshBtn').click();
+        await page.locator('#arrivalsList').getByText('No arrivals').waitFor();
+        assert.equal(await page.locator('#arrivalsList .eta-time').count(), 0);
+        assert.ok(await page.evaluate(() => app.state.updatedAt) >= beforeFailure);
+        await page.locator('#refreshFavBtn').click();
+        await page.waitForFunction(() => document.querySelector('.fav-empty')?.textContent === 'No arrivals');
+        assert.equal(await page.locator('.fav-minutes').count(), 0);
+        await page.locator('#searchBtn').click();
+        await page.getByText('No services currently available at this stop.').waitFor();
+        mode = 'malformed';
+        await page.locator('#retryBtn').click();
+        await page.getByText('Live bus data unavailable. Please try again.').waitFor();
+        mode = 'ok';
+        await page.locator('#retryBtn').click();
+        await page.locator('.service-btn[data-service="10"]').click();
+        await page.waitForFunction(() => document.querySelector('#arrivalsList .arrival-time')?.textContent === '3 min');
+        await page.waitForTimeout(1600); // existing resume event throttle
+        const beforeResume = calls;
+        await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+        await page.waitForFunction(() => !app.state.refreshing && document.querySelector('#arrivalsList .arrival-time')?.textContent === '3 min');
+        assert.ok(calls > beforeResume, 'resume obtains a fresh API response');
+        mode = 'race';
+        await page.locator('#busStopInput').fill('11111');
+        const slow = page.waitForResponse(response => response.url().includes('BusStopCode=11111'));
+        await page.locator('#searchBtn').click();
+        await page.locator('#busStopInput').fill('22222');
+        await page.locator('#searchBtn').click();
+        await page.locator('.service-btn[data-service="22"]').waitFor();
+        await (await slow).finished();
+        await page.waitForTimeout(100);
+        assert.equal(await page.evaluate(() => app.state.currentBusStop), '22222');
+        assert.equal(await page.locator('.service-btn[data-service="11"]').count(), 0);
+        await context.setOffline(true);
+        await page.reload();
+        await page.waitForFunction(() => !!window.app);
+        assert.equal(await page.locator('#fixture-network-marker').count(), 0, 'offline uses pre-cached shell');
+        await page.waitForFunction(() => document.querySelector('.fav-status')?.textContent === 'Unavailable');
+        assert.equal(await page.locator('.fav-minutes').count(), 0);
+        assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites')).length), 1);
+        assert.deepEqual(exceptions, []);
+        console.log('PASS: real Chrome mobile viewport: v8 -> v9 SW upgrade, network-first navigation, offline shell, invalid/expired filtering, live/empty/outage states, favorite and timestamp recovery, resume refresh, late-response isolation; no external API or user profile.');
+    } finally {
+        if (browser) await browser.close();
+        await new Promise(resolve => server.close(resolve));
+    }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

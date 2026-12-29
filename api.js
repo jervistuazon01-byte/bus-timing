@@ -5,6 +5,7 @@
 
 const LTA_API = {
     baseUrl: 'https://datamall2.mytransport.sg/ltaodataservice',
+    arrivalTimeoutMs: 12000,
 
     /**
      * Get API key from localStorage
@@ -70,7 +71,7 @@ const LTA_API = {
 
         // Avoid leaving the live UI indefinitely in a checking state on a bad connection.
         const controller = apiUrl === '/api/bus-arrival' ? new AbortController() : null;
-        const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
+        const timeout = controller ? setTimeout(() => controller.abort(), this.arrivalTimeoutMs) : null;
         try {
             const response = await fetch(fullUrl, {
                 method: 'GET',
@@ -439,6 +440,10 @@ function refreshLiveDataOnResume() {
     }
 
     if (window.app.state?.favorites?.length > 0) {
+        // Startup pageshow and brief app switches can overlap a healthy batch.
+        // A reconnect or a suspended, overdue batch still needs fresh requests.
+        const { favoritesRefreshing, favoriteChunkDeadline } = window.app.state;
+        if (favoritesRefreshing && now < favoriteChunkDeadline) return;
         window.app.refreshFavoriteTimings().catch((error) => {
             console.warn('Resume favorites refresh failed:', error);
         });
@@ -452,4 +457,13 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('pageshow', refreshLiveDataOnResume);
 window.addEventListener('focus', refreshLiveDataOnResume);
-window.addEventListener('online', refreshLiveDataOnResume);
+// A connection change can interrupt part of a batch. Mark it for replacement
+// even if the browser delivers the online event just after visibilitychange.
+function invalidateInterruptedFavorites() {
+    if (window.app?.state?.favoritesRefreshing) window.app.state.favoriteChunkDeadline = 0;
+}
+window.addEventListener('offline', invalidateInterruptedFavorites);
+window.addEventListener('online', () => {
+    invalidateInterruptedFavorites();
+    refreshLiveDataOnResume();
+});

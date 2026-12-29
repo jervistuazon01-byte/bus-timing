@@ -68,6 +68,7 @@ class BusTimingApp {
             arrivalsRequest: 0,
             favoritesRequest: 0,
             favoritesRefreshing: false,
+            favoriteChunkDeadline: 0,
             favTimings: {},
             favStatus: {},
             serviceUpdatedAt: {},
@@ -549,6 +550,12 @@ class BusTimingApp {
         for (let i = 0; i < stopCodes.length; i += chunkSize) {
             if (request !== this.state.favoritesRequest) return;
             const chunk = stopCodes.slice(i, i + chunkSize);
+            // Extend the deadline as each timely group finishes. A late response
+            // after suspension must not make older partial results fresh again.
+            const now = Date.now();
+            if (i === 0 || now < this.state.favoriteChunkDeadline) {
+                this.state.favoriteChunkDeadline = now + LTA_API.arrivalTimeoutMs;
+            }
 
             await Promise.all(chunk.map(async (stopCode) => {
                 try {

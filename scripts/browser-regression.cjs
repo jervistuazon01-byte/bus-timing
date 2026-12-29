@@ -140,6 +140,73 @@ async function checkDisplayTimers(browser, origin) {
     console.log('PASS: fake clock, ETA and ETA+1 ms, next bus and crowd promotion, no extra arrival requests, stable timestamp and focus, 11 slow stops plus independent selected-service poll.');
 }
 
+async function checkForeground(browser, origin) {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
+    const start = Date.parse('2026-12-29T08:00:00+08:00');
+    await page.clock.install({ time: start - 60000 });
+    await page.clock.pauseAt(start);
+    await page.addInitScript(() => {
+        window.favorites = n => Array.from({ length: n }, (_, i) => ({ stopCode: String(30000 + i), serviceNo: '10' }));
+        localStorage.setItem('favorites', JSON.stringify(favorites(3)));
+        window.fixture = { requests: 0, delay: 8500, outage: false };
+        window.fetch = async (path, options) => {
+            const url = new URL(path, location.href);
+            if (url.pathname === '/api/bus-stops') return { ok: true, json: async () => ({ value: [] }) };
+            if (url.pathname !== '/api/bus-arrival') throw Error('unexpected fixture request');
+            fixture.requests++;
+            const { delay, outage } = fixture;
+            await new Promise((resolve, reject) => {
+                const timer = setTimeout(resolve, delay);
+                options.signal.addEventListener('abort', () => { clearTimeout(timer); reject(Error('timeout')); }, { once: true });
+            });
+            if (outage) return { ok: false, status: 503, json: async () => ({ error: 'fixture outage' }) };
+            const bus = { EstimatedArrival: new Date(Date.now() + 180000).toISOString() };
+            return { ok: true, json: async () => ({ Services: [{ ServiceNo: '10', NextBus: bus }] }) };
+        };
+        window.switchApp = visible => {
+            Object.defineProperty(document, 'visibilityState', { configurable: true, value: visible ? 'visible' : 'hidden' });
+            document.dispatchEvent(new Event('visibilitychange'));
+            if (visible) window.dispatchEvent(new Event('focus'));
+        };
+    });
+    await page.goto(origin);
+    const statuses = () => page.locator('.fav-status').allTextContents();
+    assert.equal(await page.evaluate(() => fixture.requests), 3, 'initial pageshow reuses the startup requests');
+    await page.clock.runFor(3100);
+    await page.evaluate(() => switchApp(false));
+    await page.clock.runFor(3500);
+    await page.evaluate(() => switchApp(true));
+    await page.clock.runFor(1900);
+    assert.equal(await page.evaluate(() => fixture.requests), 3);
+    assert.deepEqual(await statuses(), Array(3).fill('Live'));
+
+    // Five stops finished before suspension. Keep timers paused across a 90 s
+    // wall-clock jump and let the old sixth stop succeed during the new outage.
+    await page.evaluate(() => {
+        fixture.requests = 0;
+        fixture.delay = 5500;
+        app.state.favorites = favorites(6);
+        app.refreshFavoriteTimings();
+    });
+    await page.clock.runFor(6000);
+    assert.equal(await page.evaluate(() => fixture.requests), 6);
+    await page.evaluate(() => { switchApp(false); fixture.outage = true; });
+    await page.clock.setSystemTime(start + 104500);
+    await page.evaluate(() => switchApp(true));
+    assert.equal(await page.evaluate(() => fixture.requests), 11);
+    await page.clock.runFor(5000);
+    assert.deepEqual(await statuses(), Array(6).fill('Checking'));
+    await page.clock.runFor(6000);
+    assert.deepEqual(await statuses(), Array(6).fill('Unavailable'));
+    assert.equal(await page.locator('.fav-minutes').count(), 0);
+    assert.deepEqual(errors, []);
+    await page.close();
+    console.log('PASS: initial pageshow, brief foreground return and 90 s suspension with late success during outage.');
+}
+
 async function main() {
     let browser;
     try {
@@ -174,13 +241,16 @@ async function main() {
         navigationMarker = 'new shell reached network';
         await page.reload();
         await page.locator('#fixture-network-marker').waitFor({ state: 'attached' });
-        assert.ok(await page.locator('script[src="api.js?v=5"]').count());
-        const installedApp = await page.evaluate(async () => {
-            const url = document.querySelector('script[src^="app.js?"]').src;
-            const cached = await (await caches.open('sg-bus-v9')).match(url);
-            return cached?.text();
-        });
-        assert.ok(installedApp === fs.readFileSync(path.join(root, 'app.js'), 'utf8'), 'v9 caches the exact app script loaded by the new shell');
+        for (const src of ['api.js?v=6', 'app.js?v=8']) {
+            const installed = await page.evaluate(async src => {
+                const url = document.querySelector(`script[src="${src}"]`)?.src;
+                if (!url) return null;
+                const cached = await (await caches.open('sg-bus-v9')).match(url);
+                return cached?.text();
+            }, src);
+            const actual = fs.readFileSync(path.join(root, src.split('?')[0]), 'utf8');
+            assert.ok(installed === actual, `v9 caches the exact ${src} loaded by the new shell`);
+        }
         await page.waitForFunction(() => !!window.app && document.querySelector('.fav-minutes')?.textContent === '3');
         assert.equal(await page.locator('.fav-minutes').count(), 1);
         assert.equal(await page.locator('.fav-status').textContent(), 'Live');
@@ -266,6 +336,7 @@ async function main() {
         assert.deepEqual(exceptions, []);
         console.log('PASS: real Chrome mobile viewport: v8 -> v9 SW upgrade, network-first navigation, offline shell, invalid/expired filtering, live/empty/outage states, favorite and timestamp recovery, resume refresh, late-response isolation including same-stop favorite switching; no external API or user profile.');
         await checkDisplayTimers(browser, origin);
+        await checkForeground(browser, origin);
     } finally {
         if (browser) await browser.close();
         await new Promise(resolve => server.close(resolve));
